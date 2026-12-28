@@ -207,7 +207,7 @@ function stateOf(since,until){
    returns:DB.returns.filter(function(r){return r.day>=rs&&r.day<=until}).map(cp),
    invoices:DB.invoices.filter(inR).sort(function(a,b){return a.n-b.n}).map(cp),
    credits:Object.keys(credits).sort().map(function(k){return{store:k,due:r2(credits[k])}}),dues:DB.invoices.filter(function(i){return i.due>0.005}).map(function(i){return{n:i.n,day:i.day,store:i.store,due:i.due,net:i.net}}),debts:(DB.debts||[]).filter(function(d){return d.due>0.005}).map(cp),
-   cash:DB.cash,purchases:(DB.purchases||[]).slice(-200).map(cp),expenses:(DB.expenses||[]).filter(inR).map(cp),cashlog:DB.cashlog.slice().sort(function(a,b){return b.id-a.id}).slice(0,400),lastBackup:DB.lastBackup||''}}
+   retPool:(function(){var m={};DB.returns.forEach(function(r){var x=m[r.pid]=m[r.pid]||{pid:r.pid,ret:0,sw:0};x.ret+=r.q});(DB.swaps||[]).forEach(function(w){var x=m[w.pid]=m[w.pid]||{pid:w.pid,ret:0,sw:0};x.sw+=w.q});return Object.keys(m).map(function(k){var x=m[k];return{pid:x.pid,ret:r2(x.ret),sw:r2(x.sw),left:r2(Math.max(0,x.ret-x.sw))}})})(),swaps:(DB.swaps||[]).slice(-30).map(cp),cash:DB.cash,purchases:(DB.purchases||[]).slice(-200).map(cp),expenses:(DB.expenses||[]).filter(inR).map(cp),cashlog:DB.cashlog.slice().sort(function(a,b){return b.id-a.id}).slice(0,400),lastBackup:DB.lastBackup||''}}
 async function api(p,b){
   if(DB&&!DB.wd)DB.wd=calDay();
   if(p==='state')return stateOf(since,until);
@@ -221,6 +221,27 @@ ACT['expense.add']=function(b){var a=num(b.a);if(a<=0)fail('اكتب مبلغ ا
  var cat=String(b.cat||'أخرى').slice(0,30),n=String(b.n||'').slice(0,80);DB.expenses.push({id:DB.seq.x,day:dayStr(),cat:cat,n:n,a:a});cashSet(DB.cash-a);clog('out','مصروف '+cat+(n?': '+n:''),a)};
 ACT['day.finish']=function(b){var d=DB.wd,cr=b.carry?1:0;DB.users.forEach(function(u){var a=DB.loads.some(function(l){return l.day===d&&l.uid===u.id})||DB.invoices.some(function(i){return i.day===d&&i.uid===u.id});
  if(a&&!DB.closed.some(function(c){return c.day===d&&c.uid===u.id}))ACT.close({uid:u.id,carry:u.id===1?0:cr})});ACT['day.next']({})};
+/* ===== استبدال المرتجع ===== */
+ACT['return.swap']=function(b){var p=findP(b.pid),q=num(b.q);if(!p)fail('اختر الصنف');if(q<=0)fail('اكتب الكمية');
+  var ret=DB.returns.reduce(function(a,r){return a+(r.pid===p.id?r.q:0)},0),sw=(DB.swaps||[]).reduce(function(a,w){return a+(w.pid===p.id?w.q:0)},0),left=r2(ret-sw);
+  if(q>left+0.0001)fail('المتاح للاستبدال من '+p.name+': '+left+' قطعة');
+  p.stock=r2(p.stock+q);DB.swaps=DB.swaps||[];DB.seq.w=(DB.seq.w||0)+1;DB.swaps.push({id:DB.seq.w,day:dayStr(),pid:p.id,q:r2(q)})};
+ACT['return.unswap']=function(b){var w=(DB.swaps||[]).find(function(x){return x.id==b.id});if(!w)fail('غير موجود');var p=findP(w.pid);
+  if(!p||p.stock<w.q-0.0001)fail('المخزن مفيهوش الكمية دي (اتباعت بعد الاستبدال)');p.stock=r2(p.stock-w.q);DB.swaps=DB.swaps.filter(function(x){return x!==w})};
+/* ===== إصلاحات الفحص الشامل ===== */
+/* 1) فاتورة بعد تقفيل اليوم: الكاش/المحفظة يدخل الخزنة فوراً (قبل كده كان بيضيع) */
+var _inv2=ACT.invoice;ACT.invoice=function(b){var o=_inv2(b),inv=DB.invoices[DB.invoices.length-1];
+  if(DB.closed.some(function(c){return c.day===inv.day&&c.uid===inv.uid})){var m=r2(inv.cash+inv.wal);if(m>0){cashSet(DB.cash+m);clog('in','فاتورة #'+inv.n+' بعد التقفيل',m)}if(inv.due>0)clog('due','متبقي (آجل): '+inv.store,inv.due)}
+  return o};
+/* 2) تحصيل مع الفاتورة: لو المحل مفيهوش أجل قديم يتجاهل التحصيل بدل ما يلغي الفاتورة كلها */
+ACT.invoice=(function(f){return function(b){var s=String(b.store||'').trim();if(num(b.col)>0){var has=DB.invoices.some(function(i){return i.store===s&&i.due>0})||(DB.debts||[]).some(function(d){return d.store===s&&d.due>0});if(!has){b=Object.assign({},b);b.col=0}}return f(b)}})(ACT.invoice);
+/* 3) تعديل فاتورة ما يخليش الاستبدال أكبر من المرتجع */
+var _ie=ACT['invoice.edit'];ACT['invoice.edit']=function(b){var o=_ie(b);var m={};DB.returns.forEach(function(r){m[r.pid]=(m[r.pid]||0)+r.q});(DB.swaps||[]).forEach(function(w){m[w.pid]=(m[w.pid]||0)-w.q});
+  Object.keys(m).forEach(function(k){if(m[k]<-0.0001){var p=findP(k);fail('المرتجع ده اتعمله استبدال في المخزن. ارجع من «المخزن ← المرتجع» وتراجع عن الاستبدال الأول ('+(p?p.name:'')+')')}});return o};
+/* 4) مبلغ الخزنة اليدوي بكسور: تقريب قبل الجمع */
+var _ca=ACT['cash.add'];ACT['cash.add']=function(b){b=Object.assign({},b);b.a=r2(num(b.a));return _ca(b)};
+/* 5) اسم المحل: توحيد المسافات */
+['invoice','credit.add','invoice.edit'].forEach(function(k){var f=ACT[k];ACT[k]=function(b){if(b&&b.store!==undefined){b=Object.assign({},b);b.store=String(b.store).replace(/\s+/g,' ').trim()}return f(b)}});
 /* ===== الأجل: تحصيل + إضافة يدوية ===== */
 ACT.collect=function(b){var s=String(b.store||''),l=DB.invoices.filter(function(i){return i.store===s&&i.due>0}),dl=(DB.debts||[]).filter(function(d){return d.store===s&&d.due>0}),t=r2(sumBy(l,'due')+sumBy(dl,'due'));
   var a=Math.min(num(b.amount),t);if(a<=0)fail('لا يوجد مبلغ للتحصيل');var full=a>=t-0.005,r=a;
@@ -297,6 +318,13 @@ function crAdd(){var v=+$('cra').value||0,n=$('crn').value,s=crS;if(v<=0){tell('
   tell('إضافة أجل '+money(v)+' على '+s+'؟',function(){act('credit.add',{store:s,a:v,note:n},function(){tell('تمت إضافة '+money(v)+' أجل على '+s+' ✅')})})}
 function crDel(id){tell('حذف الإضافة اليدوية دي؟',function(){act('credit.del',{id:id})})}
 function collect(s){crS=s;render()}
+function retPoolHtml(){var pl=(S.retPool||[]).filter(function(x){return x.ret>0||x.sw>0}),sw=(S.swaps||[]).slice().reverse();
+  var rows=pl.map(function(x){return `<tr><td>${esc(pname(x.pid))}</td><td>${x.ret}</td><td>${x.sw}</td><td><b>${x.left}</b></td><td>${x.left>0?`<button class='sm p' onclick=swapRet(${x.pid})>استبدل</button>`:'—'}</td></tr>`}).join('')||'<tr><td class=mu colspan=5>لا يوجد مرتجع</td></tr>';
+  return `<div class='c sc'><h2>رصيد المرتجع</h2><table><tr><th>الصنف</th><th>مرتجع</th><th>تم</th><th>باقي</th><th></th></tr>${rows}</table><p class=mu>«استبدل» بيضيف الكمية اللي تحددها لرصيد المخزن ومالوش أي علاقة بالخزنة.</p></div>`+
+  (sw.length?`<div class=c><h2>آخر الاستبدالات</h2>${sw.slice(0,15).map(function(w){return `<div class=li><div>${esc(pname(w.pid))} <span class=mu>${w.day}</span></div><b>+${w.q}</b><button class=sm style='color:var(--rd)' onclick=unswapRet(${w.id})>↩️ تراجع</button></div>`}).join('')}</div>`:'')}
+function swapRet(pid){var x=(S.retPool||[]).find(function(y){return y.pid==pid}),l=x?x.left:0,nm=pname(pid);if(l<=0)return;
+  tell('استبدال '+nm+' — المتاح '+l+' قطعة. اكتب الكمية اللي هتتضاف لرصيد المخزن (من غير أي أثر على الخزنة):',function(v){var q=+v||0;if(q<=0){tell('اكتب كمية أكبر من صفر');return}if(q>l){tell('الكمية أكبر من المتاح ('+l+')');return}act('return.swap',{pid:pid,q:q},function(){tell('تمت إضافة '+q+' '+nm+' لرصيد المخزن ✅')})},l)}
+function unswapRet(id){tell('التراجع عن الاستبدال ده؟ الكمية هتتشال من رصيد المخزن وترجع للمرتجع.',function(){act('return.unswap',{id:id})})}
 /* الأصناف */
 V.prod=function(){return `<div class=c><h2>إضافة صنف</h2><input id=pn placeholder='اسم الصنف'><div class=r></div><div class=r><input id=pk type=number min=1 placeholder='عدد القطع في الكرتونة'><select id=pu><option value=p>الأسعار للقطعة</option><option value=c>الأسعار للكرتونة</option></select></div><div class=r><input id=pc type=number min=0 step=any placeholder='سعر الشراء'><input id=ps type=number min=0 step=any placeholder='سعر البيع'></div><button class=p onclick=addProd()>حفظ</button></div>
 <div class=c><button style=width:100% onclick=seedP()>📥 إضافة أصنافي الجاهزة (٣٣ صنفاً من ملفات الإكسل)</button><p class=mu>تُضاف الأصناف غير الموجودة فقط. أسعار الحليب والعصير محسوبة للقطعة من سعر الكرتونة.</p></div>
@@ -319,8 +347,7 @@ function saveBuy(){var ps=document.querySelectorAll('.bp'),it=[];for(var i=0;i<p
 function si(n){invSub=n;render()}
 V.inv=function(){var tb=`<div class=tg><button class='${invSub?'p':''}' onclick=si(1)>📦 المخزن</button><button class='${invSub?'':'p'}' onclick=si(0)>↩️ المرتجع</button></div>`;
 if(invSub)return tb+`<div class='c sc'><table><tr><th>الصنف</th><th>القطع</th><th>كراتين</th></tr>${S.products.map(function(p){var k=p.ctn||1;return `<tr><td>${esc(p.name)}</td><td>${p.stock}</td><td>${k>1?Math.floor(p.stock/k)+' + '+(p.stock%k):'-'}</td></tr>`}).join('')}</table></div>`;
-var a={};S.returns.forEach(function(r){a[r.pid]=(a[r.pid]||0)+r.q});
-return tb+`<div class=c><h2>إجمالي المرتجع (آخر ٣٠ يوماً)</h2>`+tbl(['الصنف','الكمية'],Object.keys(a).map(function(i){return [esc(pname(i)),a[i]]}))+`<p class=mu>المرتجع يُسجَّل هنا فقط ولا يُضاف لرصيد المخزن.</p></div><h2 style='color:#fff;text-shadow:0 1px 4px #000'>التفاصيل</h2>`+tbl(['التاريخ','المحل','الصنف','الكمية'],S.returns.slice().reverse().map(function(r){return [r.day,esc(r.store),esc(pname(r.pid)),r.q]}))};
+return tb+retPoolHtml()+`<h2 style='color:#fff;text-shadow:0 1px 4px #000'>التفاصيل</h2>`+tbl(['التاريخ','المحل','الصنف','الكمية'],S.returns.slice().reverse().map(function(r){return [r.day,esc(r.store),esc(pname(r.pid)),r.q]}))};
 function tbl(h,r){return `<div class='c sc'><table><tr>${h.map(function(x){return `<th>${x}</th>`}).join('')}</tr>${r.map(function(x){return `<tr>${x.map(function(y){return `<td>${y}</td>`}).join('')}</tr>`}).join('')||`<tr><td class=mu>لا بيانات</td></tr>`}</table></div>`}
 /* التحميل */
 V.load=function(){var mine=S.loads.filter(function(l){return l.day===S.today});
